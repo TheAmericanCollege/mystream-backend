@@ -54,11 +54,29 @@ def get_playlist(url: str):
 @app.get("/stream")
 def stream_audio(video_id: str):
     url = f"https://www.youtube.com/watch?v={video_id}"
-    cmd = ["yt-dlp", "-f", "bestaudio/best", "-o", "-", "--quiet", url]
-    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    cmd = [
+        "yt-dlp",
+        "-f", "bestaudio[ext=m4a]/bestaudio/best",
+        "--no-playlist",
+        "--no-warnings",
+        "-o", "-",
+        url,
+    ]
+    process = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    first_chunk = process.stdout.read(4096)
+    if not first_chunk:
+        err_text = process.stderr.read().decode("utf-8", errors="ignore")[-400:]
+        process.terminate()
+        raise HTTPException(status_code=502, detail=f"Stream failed: {err_text}")
 
     def audio_generator():
         try:
+            yield first_chunk
             while True:
                 chunk = process.stdout.read(65536)
                 if not chunk:
@@ -66,6 +84,12 @@ def stream_audio(video_id: str):
                 yield chunk
         finally:
             process.stdout.close()
+            if process.stderr:
+                process.stderr.close()
             process.terminate()
 
-    return StreamingResponse(audio_generator(), media_type="audio/webm")
+    return StreamingResponse(
+        audio_generator(),
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "no-store"},
+    )
