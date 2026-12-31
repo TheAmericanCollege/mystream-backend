@@ -14,8 +14,7 @@ app.add_middleware(
 )
 
 SAAVN_BASES = [
-    "https://saavn.dev/api",
-    "https://jiosaavn-api-privatecvc2.vercel.app",
+    "https://jiosaavn-api-6nhf.onrender.com/api",
 ]
 
 def _pick_best_audio_url(song: dict) -> str:
