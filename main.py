@@ -1,7 +1,6 @@
-import subprocess
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+import httpx
 import yt_dlp
 
 app = FastAPI()
@@ -14,82 +13,101 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+SAAVN_BASES = [
+    "https://saavn.dev/api",
+    "https://jiosaavn-api-privatecvc2.vercel.app",
+]
+
+def _pick_best_audio_url(song: dict) -> str:
+    urls = song.get("downloadUrl") or []
+    if isinstance(urls, list) and urls:
+        for item in reversed(urls):
+            url = item.get("url") or item.get("link")
+            if url:
+                return url
+    return ""
+
+def _pick_best_image(song: dict) -> str:
+    imgs = song.get("image") or []
+    if isinstance(imgs, list) and imgs:
+        last = imgs[-1]
+        return last.get("url") or last.get("link") or ""
+    return ""
+
+def _normalize_saavn_songs(raw_songs: list) -> list:
+    out = []
+    for s in raw_songs:
+        audio_url = _pick_best_audio_url(s)
+        if not audio_url:
+            continue
+        artists = ""
+        a_obj = s.get("artists") or {}
+        if isinstance(a_obj, dict):
+            primary = a_obj.get("primary") or []
+            artists = ", ".join(a.get("name", "") for a in primary if a.get("name"))
+        if not artists:
+            artists = s.get("primaryArtists") or "JioSaavn"
+
+        out.append({
+            "id": str(s.get("id", "")),
+            "title": s.get("name") or s.get("title") or "Unknown Track",
+            "artist": artists,
+            "duration": s.get("duration") or 0,
+            "thumbnail": _pick_best_image(s),
+            "stream_url": audio_url,
+        })
+    return out
+
 @app.get("/search")
-def search_songs(q: str):
-    ydl_opts = {"quiet": True, "extract_flat": True}
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(f"ytsearch10:{q}", download=False)
-        songs = [
-            {
-                "id": e.get("id"),
-                "title": e.get("title"),
-                "duration": e.get("duration"),
-                "thumbnail": f"https://img.youtube.com/vi/{e.get('id')}/hqdefault.jpg",
-            }
-            for e in info.get("entries", [])
-            if e.get("id")
-        ]
-        return {"songs": songs}
+async def search_songs(q: str):
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        for base in SAAVN_BASES:
+            try:
+                if "saavn.dev" in base:
+                    r = await client.get(f"{base}/search/songs", params={"query": q, "limit": 15})
+                else:
+                    r = await client.get(f"{base}/search/songs", params={"query": q})
+                if r.status_code != 200:
+                    continue
+                payload = r.json()
+                data = payload.get("data") or {}
+                results = data.get("results") if isinstance(data, dict) else payload.get("results")
+                songs = _normalize_saavn_songs(results or [])
+                if songs:
+                    return {"songs": songs}
+            except Exception:
+                continue
+    raise HTTPException(status_code=502, detail="JioSaavn search unavailable right now")
 
 @app.get("/playlist")
-def get_playlist(url: str):
-    ydl_opts = {"quiet": True, "extract_flat": True}
+async def import_yt_playlist_and_match(url: str):
+    ydl_opts = {"quiet": True, "extract_flat": True, "skip_download": True}
+    titles = []
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
-            songs = [
-                {
-                    "id": e.get("id"),
-                    "title": e.get("title"),
-                    "duration": e.get("duration"),
-                    "thumbnail": f"https://img.youtube.com/vi/{e.get('id')}/hqdefault.jpg",
-                }
-                for e in info.get("entries", [])
-                if e.get("id")
-            ]
-            return {"title": info.get("title", "My Playlist"), "songs": songs}
+            for e in info.get("entries", []) or []:
+                t = e.get("title")
+                if t and t.lower() not in ("[private video]", "[deleted video]"):
+                    titles.append(t)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=f"YT playlist read failed: {e}")
 
-@app.get("/stream")
-def stream_audio(video_id: str):
-    url = f"https://www.youtube.com/watch?v={video_id}"
-    cmd = [
-        "yt-dlp",
-        "-f", "bestaudio[ext=m4a]/bestaudio/best",
-        "--no-playlist",
-        "--no-warnings",
-        "-o", "-",
-        url,
-    ]
-    process = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    matched = []
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        for title in titles[:20]:
+            clean_q = title.split("|")[0].split("(")[0].strip()
+            for base in SAAVN_BASES:
+                try:
+                    r = await client.get(f"{base}/search/songs", params={"query": clean_q, "limit": 1})
+                    if r.status_code == 200:
+                        data = r.json().get("data") or {}
+                        results = data.get("results") or []
+                        songs = _normalize_saavn_songs(results)
+                        if songs:
+                            matched.append(songs[0])
+                            break
+                except Exception:
+                    continue
 
-    first_chunk = process.stdout.read(4096)
-    if not first_chunk:
-        err_text = process.stderr.read().decode("utf-8", errors="ignore")[-400:]
-        process.terminate()
-        raise HTTPException(status_code=502, detail=f"Stream failed: {err_text}")
-
-    def audio_generator():
-        try:
-            yield first_chunk
-            while True:
-                chunk = process.stdout.read(65536)
-                if not chunk:
-                    break
-                yield chunk
-        finally:
-            process.stdout.close()
-            if process.stderr:
-                process.stderr.close()
-            process.terminate()
-
-    return StreamingResponse(
-        audio_generator(),
-        media_type="application/octet-stream",
-        headers={"Cache-Control": "no-store"},
-    )
+    return {"title": info.get("title", "Imported Playlist"), "songs": matched}
